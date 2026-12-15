@@ -13,12 +13,6 @@ from validation import ValidationCase, design_examples, surround, unitary_error
 
 
 class TestToffoliPairs(ValidationCase):
-    def check_rewrite(self, circuit, expected, **options):
-        result = OptimizeToffoliPairs(**options)(circuit.copy())
-        self.assert_unchanged(expected, result)
-        unitary_error(Operator(circuit).data, result=result)
-        return result
-
     def test_design_examples(self):
         for circuit, expected, costs in design_examples():
             with self.subTest(circuit=circuit.name):
@@ -55,6 +49,24 @@ class TestToffoliPairs(ValidationCase):
         wrong = surround(gap, RCCXGate())
         with self.assertRaisesRegex(AssertionError, "input vs wrong"):
             unitary_error(Operator(circuit).data, wrong=wrong)
+
+    def test_overlapping_pairs(self):
+        # Rewriting the CCX(0, 1, 2) pair puts a CX inside the CCX(0, 2, 1) pair.
+        # A proof using the original gates would wrongly rewrite that pair too.
+        circuit = QuantumCircuit(3)
+        circuit.ccx(0, 1, 2)
+        circuit.ccx(0, 2, 1)
+        circuit.x(0)
+        circuit.cx(2, 1)
+        circuit.ccx(0, 1, 2)
+        circuit.ccx(0, 2, 1)
+        expected = QuantumCircuit(3)
+        expected.ccx(0, 2, 1)
+        expected.x(0)
+        expected.cx(2, 1)
+        expected.cx(1, 2)
+        expected.ccx(0, 2, 1)
+        self.check_rewrite(circuit, expected)
 
     def test_symbolic_phase(self):
         theta = Parameter("theta")

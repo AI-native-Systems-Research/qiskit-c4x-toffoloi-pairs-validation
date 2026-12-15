@@ -14,6 +14,7 @@ from qiskit.circuit import ControlFlowOp
 from qiskit.circuit.library import CCXGate, RCCXGate
 from qiskit.converters import circuit_to_dag
 from qiskit.quantum_info import Operator
+from qiskit.transpiler.passes import OptimizeToffoliPairs
 
 
 ATOL = 1e-10
@@ -93,6 +94,14 @@ class ValidationCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         verify_checkout()
+
+    def check_rewrite(self, circuit, expected, *, unitary=True, **options):
+        """Check the exact standalone rewrite and, where defined, its full operator."""
+        result = OptimizeToffoliPairs(**options)(circuit.copy())
+        self.assert_unchanged(expected, result)
+        if unitary:
+            unitary_error(Operator(circuit).data, result=result)
+        return result
 
     def assert_unchanged(self, first, second):
         """Circuit equality alone permits small changes to angles and global phase."""

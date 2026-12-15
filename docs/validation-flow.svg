@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 478" width="960" height="478" role="img" aria-labelledby="title desc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" fill="#1f2933">
+  <title id="title">How the pass is checked</title>
+  <desc id="desc">Row 1: the pass runs alone on a test circuit, and the result must be the expected circuit and behave like the input. Row 2: the test circuit is compiled without the pass, giving circuit A, and with it, giving circuit B. Both must behave like the input and use only supported gates, and B must have fewer two-qubit gates, or be identical to A if there is nothing to rewrite.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 10 5 0 10z" fill="#627282"/>
+    </marker>
+  </defs>
+  <style>
+    .lane { fill: #f5f7f9; }
+    .box { fill: #ffffff; stroke: #9aa7b4; stroke-width: 1.5; }
+    .pass { fill: #e3edfd; stroke: #2f6fde; stroke-width: 1.5; }
+    .checks { fill: #e8f6ed; stroke: #2e8b57; stroke-width: 1.5; }
+    .flow { fill: none; stroke: #627282; stroke-width: 1.75; }
+    .tick { fill: none; stroke: #2e8b57; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; }
+    .heading { font-size: 17px; font-weight: 600; }
+    .strong { font-weight: 600; }
+    .note { font-size: 13px; fill: #4a5967; }
+    .mid { text-anchor: middle; }
+  </style>
+  <rect width="960" height="478" rx="10" fill="#ffffff"/>
+
+  <!-- Row 1: the pass alone -->
+  <rect class="lane" x="12" y="12" width="936" height="170" rx="10"/>
+  <text class="heading" x="34" y="45">1. Run the pass on its own</text>
+  <rect class="box" x="34" y="85" width="126" height="60" rx="8"/>
+  <text class="mid" x="97" y="120">Test circuit</text>
+  <path class="flow" d="M160 115H216" marker-end="url(#arrow)"/>
+  <rect class="pass" x="218" y="85" width="180" height="60" rx="8"/>
+  <text class="mid" x="308" y="110">Run the pass</text>
+  <text class="mid note" x="308" y="130">OptimizeToffoliPairs</text>
+  <path class="flow" d="M398 115H446" marker-end="url(#arrow)"/>
+  <rect class="box" x="448" y="85" width="126" height="60" rx="8"/>
+  <text class="mid" x="511" y="120">New circuit</text>
+  <path class="flow" d="M574 115H622" marker-end="url(#arrow)"/>
+  <rect class="checks" x="624" y="66" width="306" height="98" rx="8"/>
+  <text class="strong" x="640" y="91">Check the new circuit</text>
+  <path class="tick" d="M641 114l4 4 8-9"/>
+  <text x="662" y="119">Is exactly what we expect</text>
+  <path class="tick" d="M641 141l4 4 8-9"/>
+  <text x="662" y="146">Behaves like the test circuit</text>
+
+  <!-- Row 2: the pass inside the compiler -->
+  <rect class="lane" x="12" y="196" width="936" height="270" rx="10"/>
+  <text class="heading" x="34" y="229">2. Run the pass inside Qiskit's compiler</text>
+  <rect class="box" x="34" y="318" width="126" height="60" rx="8"/>
+  <text class="mid" x="97" y="353">Test circuit</text>
+  <path class="flow" d="M160 348H188V298H216" marker-end="url(#arrow)"/>
+  <path class="flow" d="M188 348V398H216" marker-end="url(#arrow)"/>
+  <rect class="box" x="218" y="268" width="180" height="60" rx="8"/>
+  <text class="mid" x="308" y="303">Compile without pass</text>
+  <rect class="pass" x="218" y="368" width="180" height="60" rx="8"/>
+  <text class="mid" x="308" y="403">Compile with pass</text>
+  <path class="flow" d="M398 298H446" marker-end="url(#arrow)"/>
+  <path class="flow" d="M398 398H446" marker-end="url(#arrow)"/>
+  <rect class="box" x="448" y="268" width="126" height="60" rx="8"/>
+  <text class="mid" x="511" y="303">Circuit <tspan class="strong">A</tspan></text>
+  <rect class="box" x="448" y="368" width="126" height="60" rx="8"/>
+  <text class="mid" x="511" y="403">Circuit <tspan class="strong">B</tspan></text>
+  <path class="flow" d="M574 298H622" marker-end="url(#arrow)"/>
+  <path class="flow" d="M574 398H622" marker-end="url(#arrow)"/>
+  <rect class="checks" x="624" y="262" width="306" height="172" rx="8"/>
+  <text class="strong" x="640" y="294">Compare A and B</text>
+  <path class="tick" d="M641 318l4 4 8-9"/>
+  <text x="662" y="323">Both behave like the test circuit</text>
+  <path class="tick" d="M641 346l4 4 8-9"/>
+  <text x="662" y="351">Both use only supported gates</text>
+  <path class="tick" d="M641 374l4 4 8-9"/>
+  <text x="662" y="379">B has fewer two-qubit gates</text>
+  <text class="note" x="662" y="400">If there is nothing to rewrite,</text>
+  <text class="note" x="662" y="417">B must be identical to A</text>
+</svg>
