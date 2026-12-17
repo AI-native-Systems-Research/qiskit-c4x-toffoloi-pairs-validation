@@ -1,15 +1,22 @@
 """Check the rewrites before any other transpiler pass can hide a mistake."""
 
 import random
+from collections import Counter
 
-from qiskit import QuantumCircuit
+from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
 from qiskit.circuit import Parameter
-from qiskit.circuit.library import RCCXGate
+from qiskit.circuit.library import RCCXGate, RZGate
 from qiskit.quantum_info import Operator
 from qiskit.transpiler import Target
-from qiskit.transpiler.passes import OptimizeToffoliPairs
+from qiskit.transpiler.passes import InverseCancellation, OptimizeToffoliPairs
 
-from validation import ValidationCase, design_examples, surround, unitary_error
+from validation import (
+    ValidationCase,
+    coherent_measurement,
+    design_examples,
+    surround,
+    unitary_error,
+)
 
 
 class TestToffoliPairs(ValidationCase):
@@ -30,10 +37,40 @@ class TestToffoliPairs(ValidationCase):
         gap.h(2)
         gap.h(2)
         gap.x(1)
+        circuit = surround(gap, last=(1, 0))
+        # The Rust pass leaves unrelated inverses to a separate pass.
+        self.check_rewrite(circuit, circuit)
         expected = QuantumCircuit(4)
         expected.x(1)
         expected.cx(0, 2)
-        self.check_rewrite(surround(gap, last=(1, 0)), expected)
+        result = self.check_rewrite(InverseCancellation()(circuit), expected)
+        unitary_error(Operator(circuit).data, result=result)
+
+    def test_rebuild_preserves_circuit_data(self):
+        gap = QuantumCircuit(
+            QuantumRegister(2, "controls"),
+            QuantumRegister(1, "target"),
+            ClassicalRegister(1, "unused"),
+            name="labelled rotation",
+            metadata={"example": "rotation"},
+        )
+        gap.append(RZGate(0.37, label="target phase"), [2])
+        self.check_rewrite(surround(gap), surround(gap, RCCXGate()))
+
+    def test_indirect_target_phase(self):
+        # Both helpers are restored, but a phase on the second helper can
+        # still distinguish the target before and after the first CCX.
+        for phase in (False, True):
+            with self.subTest(phase=phase):
+                gap = QuantumCircuit(5)
+                gap.cx(2, 3)
+                gap.cx(3, 4)
+                if phase:
+                    gap.t(4)
+                gap.cx(3, 4)
+                gap.cx(2, 3)
+                expected = surround(gap, RCCXGate()) if phase else gap
+                self.check_rewrite(surround(gap), expected)
 
     def test_rccx_control_order(self):
         # The gap can change control 0 when control 1 is zero. Only the
@@ -81,31 +118,31 @@ class TestToffoliPairs(ValidationCase):
                 reference = Operator(circuit.assign_parameters({theta: angle})).data
                 unitary_error(reference, result=result.assign_parameters({theta: angle}))
 
-    def test_gate_compatibility(self):
+    def test_basis_and_target_precedence(self):
         (remove, removed, _), (flip, corrected, _), (phase, relative, _) = design_examples()
         use = QuantumCircuit(4)
         use.cx(2, 3)
         compute = surround(use)
-        # This basis can synthesize CCX using controlled SX, but cannot synthesize RCCX.
+        # Only native CCX disables the RCCX rule. Translating either replacement
+        # gate is the responsibility of the rest of the pipeline.
         restricted = ["cx", "csx", "z", "sdg"]
         for circuit, expected, basis in (
             (remove, removed, ["ccx", "cx"]),
-            (flip, flip, ["ccx", "x"]),
+            (flip, corrected, ["ccx", "x"]),
             (flip, corrected, ["ccx", "x", "h", "cz"]),
             (phase, phase, ["ccx", "rz", "cx", "sx", "x"]),
             (phase, relative, ["rz", "sx", "x", "cx"]),
-            (compute, compute, restricted),
+            (compute, surround(use, RCCXGate()), restricted),
         ):
             target = Target.from_configuration(basis_gates=basis, num_qubits=circuit.num_qubits)
             # Supply a conflicting basis to make target precedence observable in both directions.
-            opposite = ["u", "cx"] if expected == circuit else ["ccx", "x"]
+            opposite = ["u", "cx"] if "ccx" in basis else ["ccx", "x"]
             for options in (dict(basis_gates=basis), dict(target=target, basis_gates=opposite)):
                 with self.subTest(basis=basis, target="target" in options):
                     self.check_rewrite(circuit, expected, **options)
 
     def test_standard_top_level_gates_only(self):
-        # Neither a gate named ccx nor CCXs in a definition count toward the
-        # threshold for running inverse cancellation.
+        # Neither a gate named ccx nor CCXs in a definition can form a pair.
         custom = QuantumCircuit(3, name="ccx")
         custom.h(2)
         hidden, _, _ = next(design_examples())
@@ -122,26 +159,36 @@ class TestToffoliPairs(ValidationCase):
     def test_unsafe_gaps(self):
         custom = QuantumCircuit(1, name="z")
         custom.h(0)
-        for name, operation in (
-            ("custom z", lambda q: q.append(custom.to_gate(), [2])),
-            ("open control", lambda q: q.cx(3, 2, ctrl_state=0)),
-            ("open CCX", lambda q: q.ccx(0, 1, 2, ctrl_state=1)),
-            ("other control", lambda q: q.cx(3, 0)),
-            ("unsupported rotation", lambda q: q.rx(1e-4, 2)),
-        ):
-            with self.subTest(gap=name):
-                gap = QuantumCircuit(4)
-                operation(gap)
+        disguised = QuantumCircuit(4, name="custom z")
+        disguised.append(custom.to_gate(), [2])
+        changed = QuantumCircuit(4, name="changed control")
+        changed.cx(3, 0)
+        feedback = QuantumCircuit(4, name="feedback to control")
+        feedback.cx(3, 2)
+        feedback.h(3)
+        feedback.cx(3, 0)
+        for gap in (disguised, changed, feedback):
+            with self.subTest(gap=gap.name):
                 circuit = surround(gap)
+                self.assertFalse(Operator(circuit).equiv(gap), "Removal should change the circuit")
                 self.check_rewrite(circuit, circuit)
 
-        # The H gate is on a fourth qubit, but that qubit feeds back into the pair.
-        gap = QuantumCircuit(4)
-        gap.cx(3, 2)
-        gap.h(3)
-        gap.cx(3, 2)
-        circuit = surround(gap)
-        self.check_rewrite(circuit, circuit)
+    def test_unsupported_commuting_gaps(self):
+        open_cx = QuantumCircuit(4, name="open CX")
+        open_cx.cx(3, 2, ctrl_state=0)
+        open_ccx = QuantumCircuit(4, name="open CCX")
+        open_ccx.ccx(0, 1, 2, ctrl_state=1)
+        rotation = QuantumCircuit(4, name="target rotation")
+        rotation.rx(1e-4, 2)
+        feedback = QuantumCircuit(4, name="feedback to target")
+        feedback.cx(3, 2)
+        feedback.h(3)
+        feedback.cx(3, 2)
+        for gap in (open_cx, open_ccx, rotation, feedback):
+            with self.subTest(gap=gap.name):
+                circuit = surround(gap)
+                unitary_error(Operator(circuit).data, removed=gap)
+                self.check_rewrite(circuit, circuit)
 
     def test_control_flow_and_unrelated_measurement(self):
         gap = QuantumCircuit(4, 1, metadata={"example": "compute"}, global_phase=0.7)
@@ -149,6 +196,11 @@ class TestToffoliPairs(ValidationCase):
         gap.measure(3, 0)
         gap.cx(2, 3)
         circuit, expected = surround(gap), surround(gap, RCCXGate())
+        # Check both measurement outcomes before appending the identical conditional.
+        result = self.check_rewrite(circuit, expected, unitary=False)
+        unitary_error(
+            Operator(coherent_measurement(circuit)).data, result=coherent_measurement(result)
+        )
         for item in (circuit, expected):
             with item.if_test((item.clbits[0], True)):
                 item.ccx(0, 1, 2)
@@ -156,9 +208,25 @@ class TestToffoliPairs(ValidationCase):
                 item.ccx(0, 1, 2)
         self.assert_unchanged(expected, OptimizeToffoliPairs()(circuit))
 
+    def test_measurement_feeds_back_through_classical_wire(self):
+        # Only a read of bit 0 connects the measurement to the final CX.
+        # Reading bit 1 instead lets the matcher postpone the measurement.
+        for bit in (0, 1):
+            with self.subTest(condition_bit=bit):
+                gap = QuantumCircuit(5, 2)
+                gap.cx(3, 2)
+                gap.measure(3, 0)
+                with gap.if_test((gap.clbits[bit], True)):
+                    gap.x(4)
+                gap.cx(4, 2)
+                circuit = surround(gap)
+                self.check_rewrite(circuit, circuit if bit == 0 else gap, unitary=False)
+
     def test_random_gaps(self):
         """Exercise overlapping pairs with both supported and unsupported intervening gates."""
         gates = (("x", 1), ("h", 1), ("t", 1), ("cx", 2), ("cz", 2), ("ccx", 3), ("rccx", 3))
+        bases = {"default": None, "native CCX": [name for name, _ in gates]}
+        totals = {label: Counter() for label in bases}
         for seed in range(200):
             rng = random.Random(seed)
             circuit = QuantumCircuit(5, global_phase=rng.random())
@@ -171,11 +239,30 @@ class TestToffoliPairs(ValidationCase):
             circuit.ccx(d, c, t)
             circuit.ccx(b, a, c)
             reference = Operator(circuit).data
-            for basis in (None, [name for name, _ in gates]):
-                with self.subTest(seed=seed, basis=basis):
+            before = circuit.count_ops()
+            for label, basis in bases.items():
+                with self.subTest(seed=seed, basis=label):
                     result = OptimizeToffoliPairs(basis_gates=basis)(circuit)
-                    if basis is not None:
-                        self.assertLessEqual(
-                            result.count_ops().get("rccx", 0), circuit.count_ops().get("rccx", 0)
-                        )
                     unitary_error(reference, result=result)
+                    # A single circuit can use several rules. Each consumes two CCXs.
+                    delta = Counter(result.count_ops())
+                    delta.subtract(before)
+                    self.assertEqual(delta["ccx"] % 2, 0)
+                    self.assertEqual(delta["rccx"] % 2, 0)
+                    pairs = -delta["ccx"] // 2
+                    cx, rccx = delta["cx"], delta["rccx"] // 2
+                    removed = pairs - cx - rccx
+                    self.assertGreaterEqual(min(removed, cx, rccx), 0)
+                    if basis is not None:
+                        self.assertEqual(rccx, 0)
+                    totals[label].update(changed=pairs > 0, removed=removed, cx=cx, rccx=rccx)
+
+        for label, counts in totals.items():
+            print(
+                f"With {label} gates, {counts['changed']}/200 random circuits changed. "
+                f"{counts['removed']} pairs removed, {counts['cx']} replaced with CX, "
+                f"{counts['rccx']} with RCCX."
+            )
+            self.assertGreater(counts["removed"], 0, label)
+            self.assertGreater(counts["cx"], 0, label)
+        self.assertGreater(totals["default"]["rccx"], 0)

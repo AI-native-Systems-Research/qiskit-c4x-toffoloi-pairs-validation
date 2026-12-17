@@ -74,7 +74,20 @@ class TestRCCXGaps(ValidationCase):
     def test_diagonal(self):
         for op, wires, gap in placements(DIAGONAL):
             with self.subTest(gate=op.name, wires=wires):
-                self.check_rewrite(surround(gap), surround(gap, gates.RCCXGate()))
+                # CCX only changes T. A diagonal that cannot see that change
+                # commutes with CCX, so the cheaper removal rule wins.
+                expected = (
+                    gap if T not in wires or op.name == "id" else surround(gap, gates.RCCXGate())
+                )
+                self.check_rewrite(surround(gap), expected)
+
+    def test_phase_on_control_depending_on_target(self):
+        # The control is restored, but its value at the T gate depends on the target.
+        gap = QuantumCircuit(3)
+        gap.cx(T, A)
+        gap.t(A)
+        gap.cx(T, A)
+        self.check_rewrite(surround(gap), surround(gap, gates.RCCXGate()))
 
     def test_bit_flips(self):
         for op, wires, gap in placements(BIT_FLIPS):
@@ -105,19 +118,13 @@ class TestRCCXGaps(ValidationCase):
                 self.check_rewrite(surround(gap), expected)
 
             with self.subTest(controls=controls, rotation=True):
-                rotation = QuantumCircuit(4)
-                rotation.rz(ANGLE, T)
-                gap = rotation.copy()
+                gap = QuantumCircuit(4)
+                gap.rz(ANGLE, T)
                 gap.ccx(*controls, T)
-                if controls == (A, B):
-                    # Inverse cancellation removes the last two identical gates.
-                    expected = QuantumCircuit(4)
-                    expected.ccx(A, B, T)
-                    expected.rz(ANGLE, T)
-                else:
-                    # Swapped controls survive cleanup. The first pair spans RZ.
-                    expected = surround(rotation, gates.RCCXGate())
-                    expected.ccx(A, B, T)
+                # In either order the last pair cancels before the RCCX search.
+                expected = QuantumCircuit(4)
+                expected.ccx(A, B, T)
+                expected.rz(ANGLE, T)
                 self.check_rewrite(surround(gap), expected)
 
     def test_only_one_control_order_works(self):

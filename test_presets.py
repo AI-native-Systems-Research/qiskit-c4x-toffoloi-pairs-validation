@@ -1,11 +1,12 @@
 """Compare preset transpilation with OptimizeToffoliPairs off and on."""
 
 import runpy
+from collections import Counter
 from itertools import product
 
 from qiskit import QuantumCircuit
 from qiskit.circuit import Parameter
-from qiskit.circuit.library import C4XGate, RCCXGate
+from qiskit.circuit.library import C4XGate, CCXGate, RCCXGate
 from qiskit.converters import circuit_to_dag, dag_to_circuit
 from qiskit.providers.fake_provider import GenericBackendV2
 from qiskit.quantum_info import Operator
@@ -14,7 +15,14 @@ from qiskit.transpiler import CouplingMap, PassManager, generate_preset_pass_man
 from qiskit.transpiler.exceptions import TranspilerError
 from qiskit.transpiler.passes import CheckGateDirection, GatesInBasis, OptimizeToffoliPairs
 
-from validation import CHECKOUT, ValidationCase, design_examples, surround, unitary_error
+from validation import (
+    CHECKOUT,
+    ValidationCase,
+    design_examples,
+    measurement_error,
+    surround,
+    unitary_error,
+)
 
 
 LEVELS = (2, 3)
@@ -43,6 +51,12 @@ def examples():
 
     gap = QuantumCircuit(4, name="controlled phase")
     gap.cp(Parameter("theta"), 0, 2)
+    yield surround(gap), surround(gap, RCCXGate()), (14, 8)
+
+    gap = QuantumCircuit(4, 1, name="helper measurement")
+    gap.cx(2, 3)
+    gap.measure(3, 0)
+    gap.cx(2, 3)
     yield surround(gap), surround(gap, RCCXGate()), (14, 8)
 
     for name in ("barrier", "delay", "measure", "reset", "if_else", "changed control"):
@@ -82,6 +96,16 @@ def workloads():
     yield "C4X gate", gate, 0
 
 
+def expected_workload(circuit):
+    """In these fixtures each repeated CCX computes and uncomputes a helper."""
+    expected = circuit.copy()
+    pairs = Counter(inst.qubits for inst in circuit if isinstance(inst.operation, CCXGate))
+    for index, inst in enumerate(circuit):
+        if isinstance(inst.operation, CCXGate) and pairs[inst.qubits] == 2:
+            expected.data[index] = inst.replace(operation=RCCXGate())
+    return expected
+
+
 def line_targets(width):
     """Bidirectional CX and CZ lines and a backend with directed ECR gates."""
     line = CouplingMap.from_line(width)
@@ -109,7 +133,10 @@ def enable_pass(manager, options):
 
 
 class TestPresets(ValidationCase):
-    comparisons = 0
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.comparisons = 0
 
     @classmethod
     def tearDownClass(cls):
@@ -132,33 +159,41 @@ class TestPresets(ValidationCase):
                 check.run(dag)
                 self.assertTrue(check.property_set["is_direction_mapped"], "Gate off the line")
 
-    def compile(self, circuit, expected, options, *, enabled):
-        manager = generate_preset_pass_manager(**options)
-        if enabled:
-            enable_pass(manager, options)
-        seen = []
-
-        def trace(pass_, dag, **kwargs):
-            if isinstance(pass_, OptimizeToffoliPairs):
-                seen.append(dag_to_circuit(dag))
-
-        output = manager.run(circuit.copy(), callback=trace)
-        self.assertEqual(len(seen), int(enabled), "Unexpected number of OptimizeToffoliPairs runs")
-        if enabled:
-            self.assert_unchanged(expected, seen[0])
-        self.assert_native(circuit, output, options)
-        return output
-
-    def compare(self, circuit, expected, reference, *, level, seed=11, **target):
-        options = dict(
-            target,
+    def compile(self, circuit, expected, *, enabled, level, seed=11, missing_gate=None, **target):
+        manager = generate_preset_pass_manager(
+            **target,
             optimization_level=level,
             seed_transpiler=seed,
             approximation_degree=1.0,
             qubits_initially_zero=False,
         )
-        off = self.compile(circuit, expected, options, enabled=False)
-        on = self.compile(circuit, expected, options, enabled=True)
+        if enabled:
+            enable_pass(manager, target)
+        seen = 0
+
+        def trace(pass_, dag, **kwargs):
+            nonlocal seen
+            if isinstance(pass_, OptimizeToffoliPairs):
+                seen += 1
+                # Check pre_init even if a later translation is expected to fail.
+                self.assert_unchanged(expected, dag_to_circuit(dag))
+
+        if missing_gate:
+            with self.assertRaisesRegex(
+                TranspilerError, rf"Unable to translate.*\b{missing_gate}\b"
+            ):
+                manager.run(circuit.copy(), callback=trace)
+            self.assertEqual(seen, 1, "Translation failed before the rewrite ran")
+            return
+
+        output = manager.run(circuit.copy(), callback=trace)
+        self.assertEqual(seen, int(enabled), "Unexpected number of OptimizeToffoliPairs runs")
+        self.assert_native(circuit, output, target)
+        return output
+
+    def compare(self, circuit, expected, reference, **options):
+        off = self.compile(circuit, expected, enabled=False, **options)
+        on = self.compile(circuit, expected, enabled=True, **options)
         before, after = off.num_nonlocal_gates(), on.num_nonlocal_gates()
         if expected == circuit:
             self.assertEqual(before, after)
@@ -176,6 +211,8 @@ class TestPresets(ValidationCase):
                 )
                 for theta in (-1.27, 0.43)
             )
+        elif "measure" in circuit.count_ops():
+            error = measurement_error(circuit, off=off, on=on)
         elif reference is None:
             self.assertTrue(NONUNITARY.intersection(circuit.count_ops()))
             self.assertEqual(expected, circuit)
@@ -206,7 +243,7 @@ class TestPresets(ValidationCase):
     def test_c4x_presets(self):
         """Cover both forms of pre_init and ensure the pass stays opt-in at every level."""
         circuit = c4x()
-        expected = OptimizeToffoliPairs()(circuit)
+        expected = expected_workload(circuit)
         self.assertEqual(expected.count_ops(), {"ccx": 1, "rccx": 4})
         reference = Operator(circuit).data
         errors = []
@@ -225,24 +262,39 @@ class TestPresets(ValidationCase):
             )
 
     def test_restricted_basis(self):
-        """A valid CCX decomposition can exist even when no RCCX translation does."""
+        """Both replacement gates need a translation in the selected basis."""
         gap = QuantumCircuit(4)
         gap.cx(2, 3)
         circuit = surround(gap)
+        expected = surround(gap, RCCXGate())
         basis = ["cx", "csx", "z", "sdg"]
         reference = Operator(circuit).data
         errors = []
+        _, (flip, corrected, _), _ = design_examples()
         for level in LEVELS:
-            with self.subTest(level=level):
+            for gate, original, rewritten, restricted, count in (
+                ("rccx", circuit, expected, basis, 11),
+                ("cx", flip, corrected, ["ccx", "x"], 2),
+            ):
+                with self.subTest(level=level, missing=gate):
+                    options = dict(level=level, basis_gates=restricted)
+                    off = self.compile(original, original, enabled=False, **options)
+                    self.assertEqual(off.num_nonlocal_gates(), count)
+                    unitary_error(Operator(original).data, off=off)
+                    self.compile(original, rewritten, enabled=True, missing_gate=gate, **options)
+
+            # Adding H and T makes the same rewrite translatable.
+            supported = [*basis, "h", "t"]
+            with self.subTest(level=level, basis=supported):
                 off, on, error = self.compare(
-                    circuit, circuit, reference, level=level, basis_gates=basis
+                    circuit, expected, reference, level=level, basis_gates=supported
                 )
-                self.assertEqual((off, on), (11, 11))
+                self.assertEqual((off, on), (11, 7))
                 errors.append(error)
                 type(self).comparisons += 1
         if errors:
             print(
-                f"\nRestricted basis, levels 2 and 3. 11 gates in both runs, "
+                f"\nRestricted basis with H and T, levels 2 and 3. 11 to 7 gates, "
                 f"{len(errors)}/2 passed, max error {max(errors):.2e}"
             )
 
@@ -284,13 +336,13 @@ class TestPresets(ValidationCase):
         print(row.format("workload", "gate", "off", "on", "passed", "max error"))
         for name, circuit, replacements in workloads():
             reference = Operator(circuit).data
-            expected = OptimizeToffoliPairs()(circuit)
+            expected = expected_workload(circuit)
             ccx = circuit.count_ops().get("ccx", 0)
             self.assertEqual(expected.count_ops().get("ccx", 0), ccx - replacements, name)
             self.assertEqual(expected.count_ops().get("rccx", 0), replacements, name)
-            if not replacements:
-                self.assert_unchanged(circuit, expected)
-            unitary_error(reference, standalone=expected)
+            standalone = OptimizeToffoliPairs()(circuit.copy())
+            self.assert_unchanged(expected, standalone)
+            unitary_error(reference, standalone=standalone)
             for gate, target in line_targets(circuit.num_qubits):
                 results = []
                 for level, seed in cases:
