@@ -7,6 +7,7 @@ from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister
 from qiskit.circuit import Parameter
 from qiskit.circuit.library import RCCXGate, RZGate
 from qiskit.quantum_info import Operator
+from qiskit.synthesis import adder_ripple_c04, adder_ripple_v95
 from qiskit.transpiler import Target
 from qiskit.transpiler.passes import InverseCancellation, OptimizeToffoliPairs
 
@@ -14,6 +15,7 @@ from validation import (
     ValidationCase,
     coherent_measurement,
     design_examples,
+    expand_adder,
     surround,
     unitary_error,
 )
@@ -31,6 +33,20 @@ class TestToffoliPairs(ValidationCase):
                     decomposed = item.decompose(gates_to_decompose=["ccx", "rccx"])
                     actual.append(decomposed.count_ops().get("cx", 0) - gap_cx)
                 self.assertEqual(tuple(actual), costs)
+
+    def test_half_and_fixed_adders(self):
+        """Check the rewrite against each input circuit, including its helper qubits."""
+        for adder in (adder_ripple_c04, adder_ripple_v95):
+            for kind in ("half", "fixed"):
+                with self.subTest(adder=adder.__name__, kind=kind):
+                    circuit = expand_adder(adder(3, kind=kind))
+                    result = OptimizeToffoliPairs()(circuit.copy())
+                    # Only the VBE half adder has two unpaired CCXs writing the carry-out.
+                    remaining = 2 if adder is adder_ripple_v95 and kind == "half" else 0
+                    counts = result.count_ops()
+                    self.assertEqual(counts.get("ccx", 0), remaining)
+                    self.assertGreater(counts.get("rccx", 0), 0)
+                    unitary_error(Operator(circuit).data, result=result)
 
     def test_swapped_controls_and_inverse_cleanup(self):
         gap = QuantumCircuit(4)

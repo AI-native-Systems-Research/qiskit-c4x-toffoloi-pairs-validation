@@ -2,9 +2,10 @@
 
 from qiskit import QuantumCircuit
 from qiskit.circuit.library import RCCXGate
+from qiskit.synthesis import adder_ripple_c04
 from qiskit.transpiler.passes import OptimizeToffoliPairs
 
-from validation import ValidationCase, surround
+from validation import ValidationCase, expand_adder, surround
 
 
 class TestSearchLimits(ValidationCase):
@@ -61,6 +62,19 @@ class TestSearchLimits(ValidationCase):
                 self.check_pair(gap, removed=width == 12)
                 self.check_pair(gap, removed=True, max_qubits=width)
                 self.check_pair(gap, removed=False, max_qubits=width - 1)
+
+    def test_cdkm_adder_width(self):
+        """The outermost pair of an eight-bit full CDKM adder needs 17 tracked qubits."""
+        circuit = expand_adder(adder_ripple_c04(8, kind="full"))
+        a = next(register for register in circuit.qregs if register.name == "a")
+        for limits, pairs in (({}, 5), ({"max_qubits": 16}, 7), ({"max_qubits": 17}, 8)):
+            with self.subTest(limits=limits):
+                expected = circuit.copy()
+                for index, inst in enumerate(circuit):
+                    if inst.operation.name == "ccx" and inst.qubits[-1] in a[-pairs:]:
+                        expected.data[index] = inst.replace(operation=RCCXGate())
+                result = self.check_rewrite(circuit, expected, unitary=False, **limits)
+                self.assertEqual(result.count_ops().get("rccx", 0), 2 * pairs)
 
     def test_second_batch_of_inputs(self):
         # Rust compares 64 inputs at a time. Qubit 6 is tracked last, so the

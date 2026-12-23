@@ -10,7 +10,7 @@ from qiskit.circuit.library import C4XGate, CCXGate, RCCXGate
 from qiskit.converters import circuit_to_dag, dag_to_circuit
 from qiskit.providers.fake_provider import GenericBackendV2
 from qiskit.quantum_info import Operator
-from qiskit.synthesis import adder_ripple_c04, synth_integer_comparator_2s
+from qiskit.synthesis import adder_ripple_c04, adder_ripple_v95, synth_integer_comparator_2s
 from qiskit.transpiler import CouplingMap, PassManager, generate_preset_pass_manager
 from qiskit.transpiler.exceptions import TranspilerError
 from qiskit.transpiler.passes import CheckGateDirection, GatesInBasis, OptimizeToffoliPairs
@@ -19,6 +19,7 @@ from validation import (
     CHECKOUT,
     ValidationCase,
     design_examples,
+    expand_adder,
     measurement_error,
     surround,
     unitary_error,
@@ -85,12 +86,15 @@ def workloads():
     benchmark = runpy.run_path(str(CHECKOUT / "test/benchmarks/utils.py"))
     ripple = benchmark["build_ripple_adder_circuit"](2)
     yield "ripple adder", ripple.remove_final_measurements(inplace=False), 4
-    adder = adder_ripple_c04(3, kind="full")
-    yield "Cuccaro adder", adder.decompose(gates_to_decompose=["MAJ", "UMA"]), 6
+    cdkm = adder_ripple_c04(3, kind="full")
+    vbe = adder_ripple_v95(2, kind="full")
+    yield "CDKM adder", expand_adder(cdkm), 6
+    yield "VBE adder", expand_adder(vbe), 4
     yield "comparator", synth_integer_comparator_2s(4, 15), 4
 
     # Controls with no visible Toffolis. The pass must leave definitions alone.
-    yield "wrapped adder", adder, 0
+    yield "wrapped CDKM", cdkm, 0
+    yield "wrapped VBE", vbe, 0
     gate = QuantumCircuit(5)
     gate.append(C4XGate(), range(5))
     yield "C4X gate", gate, 0
@@ -102,7 +106,11 @@ def expected_workload(circuit):
     pairs = Counter(inst.qubits for inst in circuit if isinstance(inst.operation, CCXGate))
     for index, inst in enumerate(circuit):
         if isinstance(inst.operation, CCXGate) and pairs[inst.qubits] == 2:
-            expected.data[index] = inst.replace(operation=RCCXGate())
+            # Both control orders work for these pairs. The pass tries the lower index first.
+            a, b, target = inst.qubits
+            if circuit.find_bit(a).index > circuit.find_bit(b).index:
+                a, b = b, a
+            expected.data[index] = inst.replace(operation=RCCXGate(), qubits=(a, b, target))
     return expected
 
 
@@ -239,6 +247,28 @@ class TestPresets(ValidationCase):
             worst = f"{max(errors):.2e}" if errors and errors[0] is not None else "-"
             passed = f"{len(errors)}/{len(LEVELS) * len(BASES)}"
             print(f"{circuit.name:<20} {counts[0]:5} {counts[1]:5} {passed:>7} {worst:>11}")
+
+    def test_three_bit_full_adders(self):
+        """Compare unrouted CX counts with the CDKM and VBE synthesis benchmarks."""
+        for name, adder, seed, ccx, rccx, costs in (
+            ("CDKM", adder_ripple_c04, 0, 0, 6, (49, 31)),
+            ("VBE", adder_ripple_v95, 12345, 2, 8, (58, 42)),
+        ):
+            with self.subTest(adder=name):
+                circuit = expand_adder(adder(3, kind="full"))
+                expected = expected_workload(circuit)
+                counts = self.check_rewrite(circuit, expected).count_ops()
+                self.assertEqual((counts.get("ccx", 0), counts["rccx"]), (ccx, rccx))
+                reference = Operator(circuit).data
+                off, on, error = self.compare(
+                    circuit, expected, reference, level=2, seed=seed, basis_gates=["u", "cx"]
+                )
+                self.assertEqual((off, on), costs)
+                type(self).comparisons += 1
+                print(
+                    f"\nThree-bit {name} full adder, {ccx} CCX and {rccx} RCCX after the pass, "
+                    f"{off} to {on} CX after compilation, max error {error:.2e}"
+                )
 
     def test_c4x_presets(self):
         """Cover both forms of pre_init and ensure the pass stays opt-in at every level."""

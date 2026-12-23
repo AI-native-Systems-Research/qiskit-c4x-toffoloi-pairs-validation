@@ -37,6 +37,11 @@ def surround(gap, gate=CCXGate(), *, first=(0, 1), last=(0, 1)):
     return circuit
 
 
+def expand_adder(circuit):
+    """Expand CDKM and VBE blocks while keeping existing CCX gates intact."""
+    return circuit.decompose(gates_to_decompose=["MAJ", "UMA", "Carry", "Carry_dg", "Sum"])
+
+
 def coherent_measurement(circuit):
     """Record one measurement on a fresh wire so both outcomes can be checked together."""
     if (
